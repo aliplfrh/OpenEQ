@@ -27,19 +27,23 @@ VB-CABLE is [donationware by VB-Audio](https://vb-audio.com/Cable/). All contrib
 ## Route your microphone
 
 1. Install VB-CABLE through OpenEQ Setup, or install it [from VB-Audio](https://vb-audio.com/Cable/) if you use the standalone build. If OpenEQ is already open, select **Refresh devices**.
-2. In OpenEQ, select your physical **Source microphone** and choose **CABLE Input** under **Send audio to**.
-3. Select **Start audio**. Enable individual EQ bands and adjust their frequency, gain, and Q. Use the output meter and preamp to avoid clipping.
-4. In Discord, Zoom, or OBS, select **OpenEQ** (Windows may display **Microphone (OpenEQ)**). Leave OpenEQ running while you use it.
+2. In OpenEQ, pick your physical **Source microphone**. OpenEQ routes the processed voice to its own virtual microphone automatically.
+3. Choose a voice preset, then select **Start OpenEQ**. The **Advanced EQ** panel stays available for manual band editing, the response curve, and volume trim.
+4. In Discord, Zoom, or OBS, select **OpenEQ** (Windows may display **Microphone (OpenEQ)**). Closing the OpenEQ window keeps it running in the notification area; use the tray icon to reopen it, start or stop audio, or quit.
 
 OpenEQ does not change your default Windows devices. If Windows switches defaults after the driver is installed, restore your usual devices in Windows Sound settings. Choose the virtual cable instead of your speakers for the processed output.
 
-Setup and OpenEQ apply the display name when the stock VB-CABLE Basic recording endpoint is active. This leaves the signed VB-Audio driver and the **CABLE Input** playback endpoint intact. A custom recording name is preserved. Reopen your calling app if its device list still shows the old name; if Windows does not allow the rename, use **CABLE Output**.
+Setup and OpenEQ apply the display name when the stock VB-CABLE Basic recording endpoint is active. This leaves the signed VB-Audio driver intact, and the playback endpoint OpenEQ renders into is renamed too so it can be found reliably. A custom recording name is preserved. Reopen your calling app if its device list still shows the old name; the tray menu's **Fix microphone name** re-applies the labels. If Windows does not allow the rename, use **CABLE Output**.
 
-## Import Sonar presets
+## Microphone presets
 
-Select **Import Sonar…** and choose either a JSON file containing a Sonar `parametricEQ` object or a Sonar SQLite database containing the `configs` table. The database importer reads the microphone presets in read-only mode. The default installed database is typically at `%ProgramData%\SteelSeries\GG\apps\sonar\db\database.db`.
+The **Your voice** section includes OpenEQ's built-in **Flat**, **Balanced**, **Broadcast**, **Clarity**, **Deep Voice**, **Less Nasal**, and **Walkie Talkie** voice EQ profiles. They work without SteelSeries GG installed. Editing any band in **Advanced EQ** switches the selection to **Custom**.
 
-OpenEQ imports the enable flags and filter parameters. Sonar noise reduction, noise gate, and other effects are outside the scope of this import. Imported presets and edits are kept for the current session.
+If SteelSeries Sonar is installed, OpenEQ reads its factory microphone EQ presets from the local database and lists them in the **SteelSeries Sonar presets** menu. These are the original Sonar EQ parameters from that installation. Sonar's other effects are not applied.
+
+Use **Import Sonar…** to open a JSON file containing a Sonar `parametricEQ` object or a different Sonar SQLite database containing the `configs` table. Both database paths are read-only. The standard installed database is `%ProgramData%\SteelSeries\GG\apps\sonar\db\database.db`.
+
+OpenEQ imports the enable flags and filter parameters. Sonar noise reduction, noise gate, and other effects are outside the scope of this import. Imported presets are kept for the current session.
 
 ## Initial build
 

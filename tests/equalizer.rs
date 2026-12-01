@@ -1,5 +1,7 @@
 use openeq::dsp::{Band, Crossfade, FilterKind, Settings};
-use openeq::presets::{from_sonar_database, from_sonar_json};
+use openeq::presets::{
+    PresetSource, built_in, from_sonar_database, from_sonar_factory_database, from_sonar_json,
+};
 use openeq::routing::{RouteSample, SampleBridge};
 use ringbuf::{HeapRb, traits::*};
 
@@ -138,6 +140,74 @@ fn sonar_database_lists_mic_presets_and_skips_incompatible_records() {
     assert_eq!(imported.skipped, 1);
     assert_eq!(imported.presets.len(), 1);
     assert_eq!(imported.presets[0].name, "Natural");
+}
+
+#[test]
+fn built_in_microphone_presets_include_a_flat_starting_point() {
+    let presets = built_in();
+    assert_eq!(presets[0].name, "Flat");
+    assert_eq!(presets[0].settings, Settings::default());
+
+    for preset in &presets {
+        assert_eq!(preset.source, PresetSource::BuiltIn);
+        for rate in [16_000, 44_100, 48_000, 96_000] {
+            let design = preset.settings.design(rate).unwrap();
+            for frequency in [60.0, 300.0, 1_000.0, 3_000.0, 7_000.0] {
+                assert!(design.response_db(frequency).is_finite());
+            }
+        }
+    }
+}
+
+#[test]
+fn walkie_talkie_preset_emphasizes_mids_over_bass_and_treble() {
+    let preset = built_in()
+        .into_iter()
+        .find(|preset| preset.name == "Walkie Talkie")
+        .unwrap();
+    let design = preset.settings.design(48_000).unwrap();
+    let midrange = design.response_db(1_000.0);
+    assert!(midrange > design.response_db(80.0) + 10.0);
+    assert!(midrange > design.response_db(12_000.0) + 10.0);
+}
+
+#[test]
+fn sonar_factory_catalog_uses_defaults_and_excludes_custom_and_other_channels() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("sonar.sqlite");
+    let database = rusqlite::Connection::open(&path).unwrap();
+    database
+        .execute_batch(
+            "CREATE TABLE configs (name TEXT, vad INTEGER, is_preset INTEGER, data TEXT, default_data TEXT);",
+        )
+        .unwrap();
+    let user_data = r#"{"parametricEQ":{"enabled":false}}"#;
+    let factory_data = r#"{"parametricEQ":{"enabled":true,"filter1":{"enabled":true,"type":"peakingEQ","frequency":250,"gain":-3,"qFactor":1}}}"#;
+    for (name, vad, is_preset, data, default_data) in [
+        ("Broadcast", 2, 1, user_data, Some(factory_data)),
+        ("Broken", 2, 1, user_data, Some("{}")),
+        ("Clarity", 2, 1, factory_data, None),
+        ("Custom", 2, 0, user_data, None),
+        ("Game", 1, 1, factory_data, Some(factory_data)),
+    ] {
+        database
+            .execute(
+                "INSERT INTO configs VALUES (?1, ?2, ?3, ?4, ?5)",
+                (name, vad, is_preset, data, default_data),
+            )
+            .unwrap();
+    }
+
+    let catalog = from_sonar_factory_database(&path).unwrap();
+    assert_eq!(catalog.skipped, 1);
+    assert_eq!(catalog.presets.len(), 2);
+    assert_eq!(catalog.presets[0].name, "Broadcast");
+    assert_eq!(catalog.presets[1].name, "Clarity");
+    for preset in catalog.presets {
+        assert_eq!(preset.source, PresetSource::Sonar);
+        assert!(preset.settings.enabled);
+        assert_eq!(preset.settings.bands[0].gain_db, -3.0);
+    }
 }
 
 #[test]

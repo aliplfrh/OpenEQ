@@ -18,6 +18,43 @@ pub struct Devices {
     pub outputs: Vec<Endpoint>,
 }
 
+pub const VIRTUAL_OUTPUT: &str = "CABLE Input (VB-Audio Virtual Cable)";
+
+#[allow(dead_code)]
+pub fn virtual_output_fallback() -> &'static str {
+    VIRTUAL_OUTPUT
+}
+
+#[allow(dead_code)]
+pub fn unique_device_index<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    expected: &str,
+) -> Option<usize> {
+    let mut found = None;
+    for (index, name) in names.into_iter().enumerate() {
+        if name == expected {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(index);
+        }
+    }
+    found
+}
+
+pub fn is_system_input(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [
+        "stereo mix",
+        "what u hear",
+        "wave out mix",
+        "loopback",
+        "sound mapper",
+    ]
+    .iter()
+    .any(|marker| name.contains(marker))
+}
+
 impl Devices {
     pub fn discover() -> Result<Self, String> {
         let host = cpal::default_host();
@@ -68,7 +105,6 @@ pub struct AudioRoute {
     _output: Stream,
     updates: HeapProd<Design>,
     stats: Arc<AudioStats>,
-    pub input_rate: u32,
     pub output_rate: u32,
 }
 
@@ -146,7 +182,6 @@ impl AudioRoute {
             _output: output_stream,
             updates,
             stats,
-            input_rate,
             output_rate,
         })
     }
@@ -257,4 +292,33 @@ where
         move |_| errors.failure.store(2, Ordering::Relaxed),
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_system_input, unique_device_index};
+
+    #[test]
+    fn virtual_route_accepts_only_one_exact_playback_device() {
+        let output = "CABLE Input (VB-Audio Virtual Cable)";
+        assert_eq!(
+            unique_device_index(
+                ["Speakers", "CABLE In 16ch (VB-Audio Virtual Cable)", output],
+                output
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            unique_device_index(["Speakers", "CABLE Input Monitor"], output),
+            None
+        );
+        assert_eq!(unique_device_index([output, output], output), None);
+    }
+
+    #[test]
+    fn system_loopback_inputs_are_not_offered_as_microphones() {
+        assert!(is_system_input("Stereo Mix (Realtek(R) Audio)"));
+        assert!(is_system_input("What U Hear (Sound Blaster)"));
+        assert!(!is_system_input("Microphone Array (Realtek(R) Audio)"));
+    }
 }

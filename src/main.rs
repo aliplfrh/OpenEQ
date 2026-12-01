@@ -2,14 +2,16 @@
 
 mod audio;
 #[cfg(windows)]
+mod tray;
+#[cfg(windows)]
 mod virtual_mic;
 
 use std::time::Duration;
 
-use audio::{AudioRoute, AudioStatus, Devices, Endpoint};
+use audio::{AudioRoute, AudioStatus, Devices, Endpoint, is_system_input, unique_device_index};
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke};
 use openeq::dsp::{BAND_COUNT, FilterKind, Settings};
-use openeq::presets::{self, Preset};
+use openeq::presets::{self, Preset, PresetSource};
 
 const ACCENT: Color32 = Color32::from_rgb(96, 214, 183);
 const PLOT_FLOOR: f64 = -24.0;
@@ -28,8 +30,8 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([820.0, 670.0])
-            .with_min_inner_size([500.0, 430.0]),
+            .with_inner_size([860.0, 720.0])
+            .with_min_inner_size([560.0, 520.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -45,29 +47,43 @@ fn main() -> eframe::Result {
 struct OpenEq {
     devices: Option<Devices>,
     microphone: Option<usize>,
-    output: Option<usize>,
+    virtual_output: Option<String>,
     route: Option<AudioRoute>,
     settings: Settings,
     pending_update: bool,
     selected_band: usize,
+    show_advanced: bool,
     presets: Vec<Preset>,
     selected_preset: Option<usize>,
     notice: Option<Result<String, String>>,
+    #[cfg(windows)]
+    tray: Option<tray::Tray>,
+    quitting: bool,
+    hide_next_frame: bool,
+    hidden_window: bool,
 }
 
 impl OpenEq {
     fn new() -> Self {
+        let mut presets = presets::built_in();
+        presets.extend(presets::installed_sonar_presets());
         let mut app = Self {
             devices: None,
             microphone: None,
-            output: None,
+            virtual_output: None,
             route: None,
             settings: Settings::default(),
             pending_update: false,
             selected_band: 0,
-            presets: Vec::new(),
-            selected_preset: None,
+            show_advanced: true,
+            presets,
+            selected_preset: Some(0),
             notice: None,
+            #[cfg(windows)]
+            tray: tray::Tray::new(false),
+            quitting: false,
+            hide_next_frame: false,
+            hidden_window: false,
         };
         app.refresh_devices();
         app
@@ -80,12 +96,27 @@ impl OpenEq {
             .map(|error| Err(format!("Could not name the OpenEQ microphone: {error}")));
         #[cfg(not(windows))]
         let naming_notice = None;
+        #[cfg(windows)]
+        {
+            self.virtual_output = virtual_mic::virtual_output_name();
+        }
         match Devices::discover() {
-            Ok(devices) => {
-                self.microphone = None;
-                self.output = devices.outputs.iter().position(|endpoint| {
-                    endpoint.name.to_ascii_lowercase().contains("cable input")
+            Ok(mut devices) => {
+                let previous = self
+                    .microphone
+                    .and_then(|index| self.devices.as_ref()?.microphones.get(index))
+                    .map(|endpoint| endpoint.name.clone());
+                devices.microphones.retain(|endpoint| {
+                    !is_system_input(&endpoint.name) && !is_virtual_microphone(&endpoint.name)
                 });
+                self.microphone = previous
+                    .and_then(|name| {
+                        devices
+                            .microphones
+                            .iter()
+                            .position(|endpoint| endpoint.name == name)
+                    })
+                    .or_else(|| default_microphone(&devices.microphones));
                 self.devices = Some(devices);
                 self.notice = naming_notice;
             }
@@ -93,12 +124,28 @@ impl OpenEq {
         }
     }
 
+    fn virtual_output_index(&self) -> Option<usize> {
+        let name = self.virtual_output.as_deref()?;
+        unique_device_index(
+            self.devices
+                .as_ref()?
+                .outputs
+                .iter()
+                .map(|endpoint| endpoint.name.as_str()),
+            name,
+        )
+    }
+
     fn sample_rate(&self) -> u32 {
         self.route
             .as_ref()
             .map(|route| route.output_rate)
             .or_else(|| {
-                let output = self.devices.as_ref()?.outputs.get(self.output?)?;
+                let output = self
+                    .devices
+                    .as_ref()?
+                    .outputs
+                    .get(self.virtual_output_index()?)?;
                 output.sample_rate
             })
             .unwrap_or(48_000)
@@ -108,11 +155,20 @@ impl OpenEq {
         let Some(devices) = &self.devices else {
             return;
         };
-        let Some((input, output)) = self
+        let Some(input) = self
             .microphone
             .and_then(|index| devices.microphones.get(index))
-            .zip(self.output.and_then(|index| devices.outputs.get(index)))
         else {
+            return;
+        };
+        let Some(output) = self
+            .virtual_output_index()
+            .and_then(|index| devices.outputs.get(index))
+        else {
+            self.notice = Some(Err(
+                "OpenEQ's audio route is not available. Install VB-CABLE, then select Refresh."
+                    .into(),
+            ));
             return;
         };
         match AudioRoute::start(input, output, self.settings) {
@@ -123,132 +179,174 @@ impl OpenEq {
             }
             Err(error) => self.notice = Some(Err(error)),
         }
+        #[cfg(windows)]
+        if let Some(tray) = &self.tray {
+            tray.set_running(self.route.is_some());
+        }
     }
 
-    fn route_controls(&mut self, ui: &mut egui::Ui) {
+    fn stop(&mut self) {
+        self.route = None;
+        #[cfg(windows)]
+        if let Some(tray) = &self.tray {
+            tray.set_running(false);
+        }
+    }
+
+    fn status_panel(&mut self, ui: &mut egui::Ui, status: Option<AudioStatus>) {
         let running = self.route.is_some();
-        if let Some(devices) = &self.devices {
-            ui.add_enabled_ui(!running, |ui| {
-                ui.columns(2, |columns| {
-                    columns[0].label("Source microphone");
-                    device_picker(
-                        &mut columns[0],
-                        "microphone",
-                        &devices.microphones,
-                        &mut self.microphone,
-                    );
-                    columns[1].label("Send audio to");
-                    device_picker(
-                        &mut columns[1],
-                        "output",
-                        &devices.outputs,
-                        &mut self.output,
-                    );
+        let ready = self.microphone.is_some() && self.virtual_output.is_some();
+        egui::Frame::group(ui.style())
+            .inner_margin(16.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (dot, title, detail) = if running {
+                        (
+                            ACCENT,
+                            "OpenEQ is live",
+                            "Your voice is being sent to Discord, Zoom, and other apps.",
+                        )
+                    } else if !ready {
+                        (
+                            ui.visuals().warn_fg_color,
+                            "Set up needed",
+                            "Install VB-CABLE and select your microphone to start.",
+                        )
+                    } else {
+                        (
+                            ui.visuals().weak_text_color(),
+                            "Ready to start",
+                            "Pick a voice preset below, then press Start.",
+                        )
+                    };
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 6.0, dot);
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(title).strong().size(17.0));
+                        ui.weak(detail);
+                    });
                 });
-            });
-        }
-
-        ui.horizontal_wrapped(|ui| {
-            if running {
-                if ui.button("Stop audio").clicked() {
-                    self.route = None;
-                }
-            } else if ui
-                .add_enabled(
-                    self.microphone.is_some() && self.output.is_some(),
-                    egui::Button::new("Start audio"),
-                )
-                .clicked()
-            {
-                self.start();
-            }
-            if ui
-                .add_enabled(!running, egui::Button::new("Refresh devices"))
-                .clicked()
-            {
-                self.refresh_devices();
-            }
-            if let Some(route) = &self.route {
-                ui.label(format!("{} → {} Hz", route.input_rate, route.output_rate));
-            }
-        });
-        ui.weak(
-            "Send to CABLE Input, then select OpenEQ (or CABLE Output) as your microphone in Discord or Zoom.",
-        );
-    }
-
-    fn import_preset(&mut self) -> Result<(), String> {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter(
-                "Sonar preset or database",
-                &["json", "db", "sqlite", "sqlite3"],
-            )
-            .pick_file()
-        else {
-            return Ok(());
-        };
-        if path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
-        {
-            let name = path.file_stem().map_or_else(
-                || "Imported preset".into(),
-                |name| name.to_string_lossy().into_owned(),
-            );
-            let json = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
-            let settings = presets::from_sonar_json(&json)?;
-            settings.design(self.sample_rate())?;
-            self.presets.push(Preset { name, settings });
-            self.select_preset(self.presets.len() - 1)?;
-            return Ok(());
-        }
-        let imported = presets::from_sonar_database(&path).map_err(|error| error.to_string())?;
-        let count = imported.presets.len();
-        let first = self.presets.len();
-        self.presets.extend(imported.presets);
-        if count > 0 {
-            self.select_preset(first)?;
-        }
-        self.notice = Some(Ok(format!(
-            "Imported {count} microphone presets; skipped {} incompatible records.",
-            imported.skipped
-        )));
-        Ok(())
-    }
-
-    fn select_preset(&mut self, index: usize) -> Result<(), String> {
-        let settings = self.presets[index].settings;
-        settings.design(self.sample_rate())?;
-        self.settings = settings;
-        self.selected_preset = Some(index);
-        self.pending_update = true;
-        self.notice = None;
-        Ok(())
-    }
-
-    fn preset_controls(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            let current_name = self
-                .selected_preset
-                .map(|index| self.presets[index].name.as_str())
-                .unwrap_or("Custom");
-            let mut requested = None;
-            egui::ComboBox::from_id_salt("presets")
-                .selected_text(current_name)
-                .show_ui(ui, |ui| {
-                    for (index, preset) in self.presets.iter().enumerate() {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if running {
                         if ui
-                            .selectable_label(self.selected_preset == Some(index), &preset.name)
+                            .add(
+                                egui::Button::new("Stop sending audio")
+                                    .min_size(egui::vec2(ui.available_width(), 38.0)),
+                            )
                             .clicked()
                         {
-                            requested = Some(index);
+                            self.stop();
+                        }
+                    } else {
+                        let button = egui::Button::new(
+                            egui::RichText::new("Start OpenEQ")
+                                .strong()
+                                .color(Color32::from_rgb(12, 26, 22)),
+                        )
+                        .min_size(egui::vec2(ui.available_width(), 38.0))
+                        .fill(ACCENT);
+                        if ui.add_enabled(ready, button).clicked() {
+                            self.start();
                         }
                     }
-                    if self.presets.is_empty() {
-                        ui.weak("Import a Sonar preset to populate this list.");
+                });
+                if let Some(status) = status {
+                    ui.add_space(10.0);
+                    show_audio_status(ui, status);
+                }
+            });
+    }
+
+    fn microphone_step(&mut self, ui: &mut egui::Ui) {
+        step_heading(ui, 1, "Your microphone", "The physical mic you speak into.");
+        let running = self.route.is_some();
+        ui.add_enabled_ui(!running, |ui| {
+            if let Some(devices) = &self.devices {
+                let selected = self
+                    .microphone
+                    .and_then(|index| devices.microphones.get(index))
+                    .map_or("Select your microphone", |endpoint| endpoint.name.as_str());
+                egui::ComboBox::from_id_salt("microphone")
+                    .width(ui.available_width())
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        for (index, device) in devices.microphones.iter().enumerate() {
+                            ui.selectable_value(
+                                &mut self.microphone,
+                                Some(index),
+                                clean_device_name(&device.name),
+                            );
+                        }
+                    });
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Refresh devices").clicked() {
+                    self.refresh_devices();
+                }
+                if running {
+                    ui.weak("Stop OpenEQ to change the microphone.");
+                }
+            });
+        });
+    }
+
+    fn preset_step(&mut self, ui: &mut egui::Ui) {
+        step_heading(
+            ui,
+            2,
+            "Your voice",
+            "Choose how you want to sound. No EQ knowledge needed.",
+        );
+        ui.horizontal_wrapped(|ui| {
+            let mut requested = self.selected_preset;
+            for (index, preset) in self.presets.iter().enumerate() {
+                if preset.source != PresetSource::BuiltIn {
+                    continue;
+                }
+                let selected = self.selected_preset == Some(index);
+                if ui
+                    .add(
+                        egui::Button::new(&preset.name)
+                            .selected(selected)
+                            .min_size(egui::vec2(0.0, 32.0)),
+                    )
+                    .clicked()
+                {
+                    requested = Some(index);
+                }
+            }
+            if let Some(index) = requested
+                && Some(index) != self.selected_preset
+                && let Err(error) = self.select_preset(index)
+            {
+                self.notice = Some(Err(error));
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let mut source = None;
+            egui::ComboBox::from_id_salt("sonar-presets")
+                .selected_text(
+                    self.selected_preset
+                        .filter(|index| self.presets[*index].source == PresetSource::Sonar)
+                        .map_or("SteelSeries Sonar presets", |index| {
+                            self.presets[index].name.as_str()
+                        }),
+                )
+                .show_ui(ui, |ui| {
+                    for (index, preset) in self.presets.iter().enumerate() {
+                        if preset.source == PresetSource::Sonar
+                            && ui
+                                .selectable_label(self.selected_preset == Some(index), &preset.name)
+                                .clicked()
+                        {
+                            source = Some(index);
+                        }
                     }
                 });
-            if let Some(index) = requested
+            if let Some(index) = source
                 && let Err(error) = self.select_preset(index)
             {
                 self.notice = Some(Err(error));
@@ -258,26 +356,53 @@ impl OpenEq {
             {
                 self.notice = Some(Err(format!("Sonar import failed: {error}")));
             }
-            if ui.button("Reset EQ").clicked() {
-                self.settings = Settings::default();
-                self.settings_changed();
+        });
+    }
+
+    fn output_step(&mut self, ui: &mut egui::Ui) {
+        step_heading(
+            ui,
+            3,
+            "Use it in other apps",
+            "OpenEQ sends your voice through a virtual microphone.",
+        );
+        let available = self.virtual_output.is_some();
+        ui.horizontal_wrapped(|ui| {
+            if available {
+                ui.label(egui::RichText::new("Ready").strong().color(ACCENT));
+                ui.label("· In Discord, Zoom, or OBS choose");
+                ui.code("OpenEQ");
+                ui.label("as the microphone.");
+            } else {
+                ui.label(egui::RichText::new("Setup needed").strong().color(ui.visuals().warn_fg_color));
+                ui.label("· VB-CABLE is not installed. Run the OpenEQ installer or install it from VB-Audio.");
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Check for other apps").clicked() {
+                #[cfg(windows)]
+                {
+                    self.notice =
+                        Some(virtual_mic::repair_names().map_err(|error| error.to_string()));
+                }
+                self.refresh_devices();
+            }
+            if self.route.is_some() {
+                ui.weak(
+                    "Keep OpenEQ running while you talk. Closing the window keeps it in the tray.",
+                );
             }
         });
     }
 
-    fn settings_changed(&mut self) {
-        self.pending_update = true;
-        self.selected_preset = None;
-    }
-
-    fn equalizer(&mut self, ui: &mut egui::Ui) {
-        self.preset_controls(ui);
+    fn advanced_eq(&mut self, ui: &mut egui::Ui) {
         let before = self.settings;
         let sample_rate = self.sample_rate();
         let max_frequency = maximum_frequency(sample_rate);
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut self.settings.enabled, "EQ enabled");
-            ui.label("Preamp");
+            ui.checkbox(&mut self.settings.enabled, "Equalizer on");
+            ui.label("Volume trim");
             ui.add(
                 egui::DragValue::new(&mut self.settings.preamp_db)
                     .range(-30.0..=30.0)
@@ -285,6 +410,7 @@ impl OpenEq {
                     .fixed_decimals(1)
                     .speed(0.1),
             );
+            ui.weak("Lower it if the meter hits the top.");
         });
 
         draw_response(ui, &mut self.settings, &mut self.selected_band, sample_rate);
@@ -293,9 +419,9 @@ impl OpenEq {
                 let label = format!(
                     "{} {}",
                     if self.settings.bands[index].enabled {
-                        "●"
+                        "on"
                     } else {
-                        "○"
+                        "off"
                     },
                     index + 1
                 );
@@ -305,7 +431,7 @@ impl OpenEq {
 
         let band = &mut self.settings.bands[self.selected_band];
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut band.enabled, "Band enabled");
+            ui.checkbox(&mut band.enabled, "Band on");
             egui::ComboBox::from_id_salt("filter_type")
                 .selected_text(band.kind.label())
                 .show_ui(ui, |ui| {
@@ -336,9 +462,70 @@ impl OpenEq {
                     .speed(0.01),
             );
         });
+        ui.weak(
+            "Tip: drag the dots on the graph. A narrow Q only changes a small frequency range.",
+        );
         if before != self.settings {
             self.settings_changed();
         }
+    }
+
+    fn import_preset(&mut self) -> Result<(), String> {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(
+                "Sonar preset or database",
+                &["json", "db", "sqlite", "sqlite3"],
+            )
+            .pick_file()
+        else {
+            return Ok(());
+        };
+        if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+        {
+            let name = path.file_stem().map_or_else(
+                || "Imported preset".into(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            let json = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+            let settings = presets::from_sonar_json(&json)?;
+            settings.design(self.sample_rate())?;
+            self.presets.push(Preset {
+                name,
+                settings,
+                source: PresetSource::Imported,
+            });
+            self.select_preset(self.presets.len() - 1)?;
+            return Ok(());
+        }
+        let imported = presets::from_sonar_database(&path).map_err(|error| error.to_string())?;
+        let count = imported.presets.len();
+        let first = self.presets.len();
+        self.presets.extend(imported.presets);
+        if count > 0 {
+            self.select_preset(first)?;
+        }
+        self.notice = Some(Ok(format!(
+            "Imported {count} microphone presets; skipped {} incompatible records.",
+            imported.skipped
+        )));
+        Ok(())
+    }
+
+    fn select_preset(&mut self, index: usize) -> Result<(), String> {
+        let settings = self.presets[index].settings;
+        settings.design(self.sample_rate())?;
+        self.settings = settings;
+        self.selected_preset = Some(index);
+        self.pending_update = true;
+        self.notice = None;
+        Ok(())
+    }
+
+    fn settings_changed(&mut self) {
+        self.pending_update = true;
+        self.selected_preset = None;
     }
 
     fn send_update(&mut self) {
@@ -356,31 +543,98 @@ impl OpenEq {
     fn check_audio(&mut self, context: &egui::Context) -> Option<AudioStatus> {
         let status = self.route.as_ref()?.status();
         if let Some(error) = status.error {
-            self.route = None;
+            self.stop();
             self.notice = Some(Err(error.into()));
             return None;
         }
         context.request_repaint_after(Duration::from_millis(80));
         Some(status)
     }
+
+    fn has_tray(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.tray.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    fn hidden(&self) -> bool {
+        self.hidden_window
+    }
+    #[cfg(windows)]
+    fn handle_tray(&mut self, context: &egui::Context) {
+        while let Some(command) = tray::poll() {
+            match command {
+                tray::TrayCommand::Show => {
+                    self.hidden_window = false;
+                    context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    context.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                tray::TrayCommand::Toggle => {
+                    if self.route.is_some() {
+                        self.stop();
+                    } else {
+                        self.start();
+                    }
+                }
+                tray::TrayCommand::Repair => {
+                    self.notice =
+                        Some(virtual_mic::repair_names().map_err(|error| error.to_string()));
+                    self.refresh_devices();
+                }
+                tray::TrayCommand::Quit => {
+                    self.quitting = true;
+                    context.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for OpenEq {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        self.handle_tray(context);
+        if self.hidden() {
+            context.request_repaint_after(Duration::from_millis(250));
+            return;
+        }
+        if !self.quitting
+            && context.input(|input| input.viewport().close_requested())
+            && self.has_tray()
+        {
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_next_frame = true;
+            context.request_repaint();
+        }
+        if std::mem::take(&mut self.hide_next_frame) {
+            self.hidden_window = true;
+            context.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
         let status = self.check_audio(context);
         egui::CentralPanel::default().show(context, |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.heading(egui::RichText::new("OpenEQ").size(30.0).color(ACCENT));
-                    ui.weak("Parametric microphone equalizer");
-                    ui.add_space(10.0);
-                    egui::Frame::group(ui.style()).show(ui, |ui| self.route_controls(ui));
-                    ui.add_space(10.0);
-                    self.equalizer(ui);
-                    if let Some(status) = status {
-                        show_audio_status(ui, status);
-                    }
+                    ui.weak("Better microphone sound in three simple steps.");
+                    ui.add_space(12.0);
+                    self.status_panel(ui, status);
+                    ui.add_space(14.0);
+                    self.microphone_step(ui);
+                    ui.add_space(14.0);
+                    self.preset_step(ui);
+                    ui.add_space(14.0);
+                    self.output_step(ui);
+                    ui.add_space(14.0);
+                    let response = egui::CollapsingHeader::new("Advanced EQ")
+                        .default_open(self.show_advanced)
+                        .show(ui, |ui| self.advanced_eq(ui));
+                    self.show_advanced = response.openness > 0.5;
                     if let Err(error) = self.settings.design(self.sample_rate()) {
                         ui.colored_label(ui.visuals().error_fg_color, error);
                     }
@@ -395,27 +649,53 @@ impl eframe::App for OpenEq {
                     }
                 });
         });
+        #[cfg(not(windows))]
+        {
+            let _ = &self.quitting;
+        }
         self.send_update();
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.quitting = true;
     }
 }
 
-fn device_picker(
-    ui: &mut egui::Ui,
-    id: &str,
-    endpoints: &[Endpoint],
-    selected: &mut Option<usize>,
-) {
-    let text = selected
-        .and_then(|index| endpoints.get(index))
-        .map_or("Select a device", |endpoint| endpoint.name.as_str());
-    egui::ComboBox::from_id_salt(id)
-        .width(ui.available_width())
-        .selected_text(text)
-        .show_ui(ui, |ui| {
-            for (index, device) in endpoints.iter().enumerate() {
-                ui.selectable_value(selected, Some(index), &device.name);
-            }
-        });
+fn step_heading(ui: &mut egui::Ui, number: usize, title: &str, hint: &str) {
+    ui.horizontal(|ui| {
+        let (badge, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+        ui.painter()
+            .circle_filled(badge.center(), 11.0, ACCENT.gamma_multiply(0.22));
+        ui.painter().text(
+            badge.center(),
+            egui::Align2::CENTER_CENTER,
+            number.to_string(),
+            egui::FontId::proportional(12.0),
+            ACCENT,
+        );
+        ui.label(egui::RichText::new(title).strong().size(17.0));
+    });
+    ui.weak(hint);
+    ui.add_space(6.0);
+}
+
+fn is_virtual_microphone(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("vb-audio") || name.contains("cable output") || name.contains("openeq")
+}
+
+fn clean_device_name(name: &str) -> &str {
+    name.split(" (").next().map_or(name, |short| short.trim())
+}
+
+fn default_microphone(endpoints: &[Endpoint]) -> Option<usize> {
+    endpoints
+        .iter()
+        .position(|endpoint| {
+            let name = endpoint.name.to_ascii_lowercase();
+            name.contains("microphone") || name.contains("mic")
+        })
+        .or(if endpoints.is_empty() { None } else { Some(0) })
 }
 
 fn maximum_frequency(sample_rate: u32) -> f64 {
@@ -575,10 +855,12 @@ fn show_audio_status(ui: &mut egui::Ui, status: AudioStatus) {
             } else {
                 ACCENT
             })
-            .text(format!("Output peak: {db:+.1} dBFS")),
+            .text(format!("Your voice level: {db:+.1} dBFS")),
     );
-    ui.weak(format!(
-        "Clipped frames: {}  ·  Buffer underruns: {}  ·  Dropped input frames: {}",
-        status.clipped, status.underruns, status.dropped
-    ));
+    if status.clipped > 0 || status.underruns > 0 || status.dropped > 0 {
+        ui.weak(format!(
+            "Clipped frames: {}  ·  Buffer underruns: {}  ·  Dropped input frames: {}",
+            status.clipped, status.underruns, status.dropped
+        ));
+    }
 }
