@@ -1,0 +1,19 @@
+[package]
+name = "openeq"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Parametric microphone equalizer for Windows"
+repository = "https://github.com/aliplfrh/OpenEQ"
+
+[dependencies]
+cpal = "0.15.3"
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+rfd = "0.15"
+ringbuf = "0.4"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
