@@ -1,0 +1,11 @@
+Virtual microphone
+
+OpenEQ can download and install the original VB-CABLE Basic package from VB-Audio. If VB-CABLE is already installed, Setup uses the existing installation. You can skip the driver and install OpenEQ alone.
+
+VB-CABLE is donationware by VB-Audio. All contributions are welcome.
+Product and licensing: https://vb-audio.com/Cable/
+Donate or buy a license: https://shop.vb-audio.com/en/win-apps/11-vb-cable.html
+
+Windows may ask you to approve the driver. Restart Windows when prompted, then open OpenEQ. Setup and OpenEQ name the stock VB-CABLE recording endpoint OpenEQ when Windows makes it available. Send audio to CABLE Input and select OpenEQ in Discord, Zoom, or OBS. If the new name is not shown, reopen the calling app or select CABLE Output.
+
+OpenEQ does not set your default sound devices. Windows may choose the newly installed cable as a default; if that happens, use Windows Sound settings to restore your usual speakers and microphone.

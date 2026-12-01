@@ -1,6 +1,8 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod audio;
+#[cfg(windows)]
+mod virtual_mic;
 
 use std::time::Duration;
 
@@ -14,6 +16,16 @@ const PLOT_FLOOR: f64 = -24.0;
 const PLOT_CEILING: f64 = 24.0;
 
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--name-virtual-microphone"))
+    {
+        if virtual_mic::name_virtual_microphone().is_err() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([820.0, 670.0])
@@ -62,6 +74,12 @@ impl OpenEq {
     }
 
     fn refresh_devices(&mut self) {
+        #[cfg(windows)]
+        let naming_notice = virtual_mic::name_virtual_microphone()
+            .err()
+            .map(|error| Err(format!("Could not name the OpenEQ microphone: {error}")));
+        #[cfg(not(windows))]
+        let naming_notice = None;
         match Devices::discover() {
             Ok(devices) => {
                 self.microphone = None;
@@ -69,7 +87,7 @@ impl OpenEq {
                     endpoint.name.to_ascii_lowercase().contains("cable input")
                 });
                 self.devices = Some(devices);
-                self.notice = None;
+                self.notice = naming_notice;
             }
             Err(error) => self.notice = Some(Err(format!("Could not list audio devices: {error}"))),
         }
@@ -112,7 +130,7 @@ impl OpenEq {
         if let Some(devices) = &self.devices {
             ui.add_enabled_ui(!running, |ui| {
                 ui.columns(2, |columns| {
-                    columns[0].label("Microphone");
+                    columns[0].label("Source microphone");
                     device_picker(
                         &mut columns[0],
                         "microphone",
@@ -155,7 +173,7 @@ impl OpenEq {
             }
         });
         ui.weak(
-            "For VB-CABLE, send audio to CABLE Input and select CABLE Output in Discord or Zoom.",
+            "Send to CABLE Input, then select OpenEQ (or CABLE Output) as your microphone in Discord or Zoom.",
         );
     }
 
